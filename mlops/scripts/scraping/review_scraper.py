@@ -1,21 +1,44 @@
-"""Scraper for fetching reviews for movies and TV shows using Firecrawl search and scrape."""
+"""Scraper for fetching reviews for movies and TV shows using the Firecrawl API."""
 
 import logging
 import os
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 from ..utils.config_loader import load_config
 
-# Imports for Firecrawl tools and their arguments
-from .default_api import (
-    McpFirecrawl_mcpFirecrawlScrapeExtract,
-    McpFirecrawl_mcpFirecrawlSearchScrapeoptions,
-    mcp_firecrawl_scrape,
-    mcp_firecrawl_search,
-)
-
 logger = logging.getLogger(__name__)
+
+FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v1/scrape"
+FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v1/search"
+
+
+def _create_firecrawl_session(api_key: str, max_retries: int = 3) -> requests.Session:
+    """Create a configured requests session for Firecrawl API calls."""
+
+    session = requests.Session()
+    retry_strategy = Retry(
+        total=max_retries,
+        backoff_factor=1,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"],
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+    session.headers.update(
+        {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+    )
+
+    return session
 
 
 def _get_domain_name(url: str) -> str:
@@ -42,7 +65,11 @@ def _get_domain_name(url: str) -> str:
 
 
 def _search_for_review_pages(
-    item_title: str, item_detail_url: str, search_limit: int
+    item_title: str,
+    item_detail_url: str,
+    search_limit: int,
+    *,
+    session: requests.Session,
 ) -> List[Dict[str, Any]]:
     """Search for review pages using Firecrawl."""
     search_query = f"{item_title} movie reviews"
@@ -51,30 +78,42 @@ def _search_for_review_pages(
 
     logger.info(f"Searching for reviews with query: '{search_query}'")
     try:
-        search_results_response = mcp_firecrawl_search(
-            query=search_query,
-            limit=search_limit,
-            scrapeOptions=McpFirecrawl_mcpFirecrawlSearchScrapeoptions(
-                formats=["markdown"]  # Not strictly needed if only using URLs
-            ),
+        response = session.post(
+            FIRECRAWL_SEARCH_ENDPOINT,
+            json={"query": search_query, "limit": search_limit},
+            timeout=30,
         )
+        response.raise_for_status()
 
+        search_results_response = response.json()
+
+        # Handle multiple possible response formats from the API
         if isinstance(search_results_response, list):
             return search_results_response
-        if isinstance(search_results_response, dict) and isinstance(
-            search_results_response.get("data"), list
-        ):
-            return search_results_response["data"]
-        if isinstance(search_results_response, dict) and isinstance(
-            search_results_response.get("results"), list
-        ):
-            return search_results_response["results"]
+
+        if isinstance(search_results_response, dict):
+            data_field = search_results_response.get("data")
+            results_field = search_results_response.get("results")
+
+            if isinstance(data_field, list):
+                return data_field
+
+            if isinstance(results_field, list):
+                return results_field
+
+            if isinstance(data_field, dict):
+                for key in ("items", "results", "data"):
+                    nested_value = data_field.get(key)
+                    if isinstance(nested_value, list):
+                        return nested_value
 
         logger.warning(
-            f"Unexpected format from review search for '{item_title}'. Response: {search_results_response}"
+            "Unexpected format from review search for '%s'. Response: %s",
+            item_title,
+            search_results_response,
         )
         return []
-    except Exception as e_search:
+    except requests.RequestException as e_search:
         logger.error(
             f"Error during Firecrawl search for '{item_title}': {e_search}",
             exc_info=True,
@@ -89,36 +128,59 @@ def _scrape_reviews_from_page(
     max_reviews_per_site: int,
     review_extract_prompt: str,
     review_extract_schema: Dict[str, Any],
+    *,
+    session: requests.Session,
 ) -> List[Dict[str, Any]]:
     """Scrape a single page for reviews using Firecrawl."""
     page_reviews: List[Dict[str, Any]] = []
     logger.info(f"Attempting to scrape reviews from: {page_url} (Title: {page_title})")
     try:
-        scraped_page_response = mcp_firecrawl_scrape(
-            url=page_url,
-            formats=["extract"],
-            extract=McpFirecrawl_mcpFirecrawlScrapeExtract(
-                prompt=review_extract_prompt.format(
-                    max_reviews_per_site=max_reviews_per_site
-                ),
-                schema=review_extract_schema,
-            ),
-            onlyMainContent=True,
-            waitFor=3000,  # Shorter wait for review pages
+        response = session.post(
+            FIRECRAWL_SCRAPE_ENDPOINT,
+            json={
+                "url": page_url,
+                "formats": ["extract"],
+                "extract": {
+                    "prompt": review_extract_prompt.format(
+                        max_reviews_per_site=max_reviews_per_site
+                    ),
+                    "schema": review_extract_schema,
+                },
+                "onlyMainContent": True,
+                "waitFor": 3000,
+            },
+            timeout=45,
         )
+        response.raise_for_status()
 
-        extracted_data = None
-        if isinstance(scraped_page_response, dict):
-            if (
-                "extract" in scraped_page_response
-                and isinstance(scraped_page_response.get("extract"), dict)
-                and isinstance(scraped_page_response["extract"].get("data"), list)
-            ):
-                extracted_data = scraped_page_response["extract"]["data"]
-            elif "data" in scraped_page_response and isinstance(
-                scraped_page_response.get("data"), list
-            ):
-                extracted_data = scraped_page_response["data"]
+        scraped_page_response = response.json()
+
+        extracted_data: Optional[List[Dict[str, Any]]] = None
+
+        potential_data_sources = [
+            scraped_page_response,
+            scraped_page_response.get("data")
+            if isinstance(scraped_page_response, dict)
+            else None,
+        ]
+
+        for candidate in potential_data_sources:
+            if isinstance(candidate, dict):
+                extract_section = candidate.get("extract")
+                if isinstance(extract_section, dict) and isinstance(
+                    extract_section.get("data"), list
+                ):
+                    extracted_data = extract_section["data"]
+                    break
+                if isinstance(extract_section, list):
+                    extracted_data = extract_section
+                    break
+                if isinstance(candidate.get("data"), list):
+                    extracted_data = candidate["data"]
+                    break
+            elif isinstance(candidate, list):
+                extracted_data = candidate
+                break
 
         if extracted_data:
             logger.info(
@@ -140,9 +202,11 @@ def _scrape_reviews_from_page(
                     )
         else:
             logger.warning(
-                f"No reviews extracted or unexpected format from {page_url}. Response: {scraped_page_response}"
+                "No reviews extracted or unexpected format from %s. Response: %s",
+                page_url,
+                scraped_page_response,
             )
-    except Exception as e_scrape:
+    except requests.RequestException as e_scrape:
         logger.error(
             f"Error scraping review page {page_url} for '{item_title}': {e_scrape}",
             exc_info=True,
@@ -156,19 +220,31 @@ def fetch_reviews_for_item(
     item_detail_url: str,  # Kept for context
     max_search_results_to_process: int = 3,  # Max search results to attempt to scrape
     max_reviews_per_site: int = 1,  # Max reviews to extract from a single site page
-    firecrawl_api_key: Optional[str] = None,  # For MCP tool consistency
+    firecrawl_api_key: Optional[str] = None,
+    *,
+    session: Optional[requests.Session] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch reviews for a given movie/TV show using Firecrawl search and scrape.
 
     Orchestrates searching for review pages and then scraping each page.
     """
+    if session is None:
+        api_key = firecrawl_api_key or os.getenv("FIRECRAWL_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "FIRECRAWL_API_KEY must be provided either as an argument or environment variable"
+            )
+        session = _create_firecrawl_session(api_key)
+
     config = load_config()
     search_limit = config.get("scraping", {}).get("review_search_limit", 5)
     max_total_reviews = config.get("scraping", {}).get("max_total_reviews_per_item", 5)
 
     logger.info(f"Fetching reviews for: '{item_title}' (Source URL: {item_detail_url})")
 
-    search_results = _search_for_review_pages(item_title, item_detail_url, search_limit)
+    search_results = _search_for_review_pages(
+        item_title, item_detail_url, search_limit, session=session
+    )
 
     if not search_results:
         logger.info(f"No search results found for review query for '{item_title}'")
@@ -230,6 +306,7 @@ def fetch_reviews_for_item(
             max_reviews_per_site,
             review_extract_prompt,
             review_extract_schema,
+            session=session,
         )
 
         for review in reviews_from_page:

@@ -125,6 +125,11 @@ def test_justwatch_scraper():
 
     # Verify API calls
     assert mock_session.post.call_count >= 2
+    first_call = mock_session.post.call_args_list[0]
+    first_call_kwargs = first_call.kwargs
+    assert first_call_kwargs["json"]["url"].endswith("/new")
+    assert first_call_kwargs["json"]["formats"] == ["json"]
+    assert "prompt" in first_call_kwargs["json"]["jsonOptions"]
 
     # Test data saving
     with tempfile.TemporaryDirectory() as tmp_dir:
